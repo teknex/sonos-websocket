@@ -2,9 +2,11 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 
 from sonos_websocket import SonosWebsocket
+from sonos_websocket.exception import SonosWebsocketError
 
 PLAYER_ID = "RINCON_1234567890"
 CLIP_ID_VALUE = "clip-abc-123"
@@ -66,3 +68,112 @@ async def test_cancel_clip(ws: SonosWebsocket) -> None:
     assert command["playerId"] == PLAYER_ID
     assert options["id"] == CLIP_ID_VALUE
     assert result == expected_response
+
+
+def _socket(*frames: object) -> MagicMock:
+    """Return a WebSocket with scripted incoming frames."""
+    messages = [
+        MagicMock(type=aiohttp.WSMsgType.TEXT, json=MagicMock(return_value=frame))
+        if isinstance(frame, list)
+        else frame
+        for frame in frames
+    ]
+    return MagicMock(
+        closed=False,
+        send_json=AsyncMock(),
+        receive=AsyncMock(side_effect=messages),
+        close=AsyncMock(),
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError(), ConnectionResetError(), MagicMock(type=aiohttp.WSMsgType.CLOSED)],
+)
+async def test_uncertain_load_is_not_replayed(failure: object) -> None:
+    """Do not replay a load or reuse its connection after losing the reply."""
+    late = [{"success": True}, {"id": CLIP_ID_VALUE}]
+    first = _socket(failure, late)
+    rejected = [{"success": False}, {"errorCode": "ERROR_MISSING_PARAMETERS"}]
+    second = _socket(rejected)
+    session = MagicMock(ws_connect=AsyncMock(side_effect=[first, second]))
+    client = SonosWebsocket("192.168.1.100", PLAYER_ID, "Sonos_test", session)
+    with pytest.raises(SonosWebsocketError, match="outcome unknown"):
+        await client.play_clip(TEST_URI)
+    first.send_json.assert_awaited_once()
+    first.close.assert_awaited_once()
+    assert await client.cancel_clip("previous") == rejected
+    second.send_json.assert_awaited_once()
+
+
+async def test_clip_events_do_not_displace_replies(ws: SonosWebsocket) -> None:
+    """Wait for the command reply even when a status event arrives first."""
+    event = [
+        {"namespace": "audioClip:1", "type": "audioClipStatus"},
+        {"audioClips": []},
+    ]
+    load = [{"success": True}, {"id": CLIP_ID_VALUE}]
+    cancel = [{"success": True}, {}]
+    ws.ws = _socket(event, load, event, cancel)
+    assert await ws.play_clip(TEST_URI) == load
+    assert await ws.cancel_clip(CLIP_ID_VALUE) == cancel
+
+
+@pytest.mark.parametrize("data", [{}, {"id": ""}, {"id": "  "}, {"id": 7}])
+async def test_load_requires_clip_id(ws: SonosWebsocket, data: dict) -> None:
+    """A successful load without a usable ID cannot confirm the new clip."""
+    ws.ws = _socket([{"success": True}, data])
+    with pytest.raises(SonosWebsocketError, match="outcome unknown"):
+        await ws.play_clip(TEST_URI)
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        [{"success": True}, {"id": "other"}],
+        [{"success": True}, {"id": CLIP_ID_VALUE}],
+        [{"success": True, "command": "loadAudioClip"}, {}],
+        [{"success": True, "playerId": "other"}, {}],
+        TimeoutError(),
+    ],
+)
+async def test_uncertain_cancel(ws: SonosWebsocket, frame: object) -> None:
+    """An unrelated success or lost acknowledgement cannot confirm cancellation."""
+    socket = _socket(frame)
+    ws.ws = socket
+    with pytest.raises(SonosWebsocketError, match="outcome unknown"):
+        await ws.cancel_clip(CLIP_ID_VALUE)
+    socket.send_json.assert_awaited_once()
+
+
+async def test_malformed_reply_does_not_repeat_command() -> None:
+    """An invalid response cannot prove that a skip failed."""
+    first = _socket(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, "{", None))
+    second = _socket([{"success": True}, {}])
+    session = MagicMock(ws_connect=AsyncMock(side_effect=[first, second]))
+    client = SonosWebsocket("192.168.1.100", session=session)
+    with pytest.raises(SonosWebsocketError, match="outcome unknown"):
+        await client.send_command(
+            {"namespace": "playback:1", "command": "skipToNextTrack"}
+        )
+    first.send_json.assert_awaited_once()
+    second.send_json.assert_not_awaited()
+
+
+async def test_command_inputs_are_copied() -> None:
+    """Keep the original command and target while waiting for a connection."""
+    command = {"namespace": "audioClip:1", "command": "cancelAudioClip"}
+    options = {"id": CLIP_ID_VALUE}
+    socket = _socket([{"success": True, "command": "cancelAudioClip"}, options.copy()])
+
+    async def connect(*_args: object, **_kwargs: object) -> MagicMock:
+        command["command"] = "loadAudioClip"
+        options["id"] = "other"
+        return socket
+
+    session = MagicMock(ws_connect=AsyncMock(side_effect=connect))
+    client = SonosWebsocket("192.168.1.100", session=session)
+    await client.send_command(command, options)
+    header, data = socket.send_json.await_args.args[0]
+    assert header["command"] == "cancelAudioClip"
+    assert data["id"] == CLIP_ID_VALUE
