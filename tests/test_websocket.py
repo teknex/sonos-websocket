@@ -7,17 +7,21 @@ import pytest
 from sonos_websocket import SonosWebsocket
 
 PLAYER_ID = "RINCON_1234567890"
+HOUSEHOLD_ID = "Sonos_test"
 CLIP_ID_VALUE = "clip-abc-123"
 TEST_URI = "http://example.com/clip.mp3"
 
 
 @pytest.fixture
 def ws() -> SonosWebsocket:
-    """Return a SonosWebsocket instance with a pre-set player ID."""
+    """Return a SonosWebsocket instance with both IDs supplied."""
     mock_session = MagicMock()
     mock_session.closed = False
     instance = SonosWebsocket(
-        "192.168.1.100", player_id=PLAYER_ID, session=mock_session
+        "192.168.1.100",
+        player_id=PLAYER_ID,
+        household_id=HOUSEHOLD_ID,
+        session=mock_session,
     )
     return instance
 
@@ -35,6 +39,7 @@ async def test_play_clip(ws: SonosWebsocket) -> None:
     assert command["namespace"] == "audioClip:1"
     assert command["command"] == "loadAudioClip"
     assert command["playerId"] == PLAYER_ID
+    assert command["householdId"] == HOUSEHOLD_ID
     assert options["streamUrl"] == TEST_URI
     assert "volume" not in options
     assert result == expected_response
@@ -64,5 +69,23 @@ async def test_cancel_clip(ws: SonosWebsocket) -> None:
     assert command["namespace"] == "audioClip:1"
     assert command["command"] == "cancelAudioClip"
     assert command["playerId"] == PLAYER_ID
+    assert command["householdId"] == HOUSEHOLD_ID
     assert options["id"] == CLIP_ID_VALUE
     assert result == expected_response
+
+
+async def test_clip_with_player_id_only() -> None:
+    """Discover the household once for playback and cancellation."""
+    ws = SonosWebsocket("192.168.1.100", player_id=PLAYER_ID, session=MagicMock())
+    discovery = [{"success": False, "householdId": HOUSEHOLD_ID}, {}]
+    scheduled = [{"success": True}, {"id": CLIP_ID_VALUE}]
+    with patch.object(
+        ws, "send_command", side_effect=[discovery, scheduled, [{"success": True}, {}]]
+    ) as send:
+        _, clip = await ws.play_clip(TEST_URI)
+        await ws.cancel_clip(clip["id"])
+
+    probe, load, cancel = send.await_args_list
+    assert probe.args == ({},)
+    assert load.args[0]["householdId"] == HOUSEHOLD_ID
+    assert cancel.args[0]["householdId"] == HOUSEHOLD_ID

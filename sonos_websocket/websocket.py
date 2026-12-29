@@ -129,6 +129,7 @@ class SonosWebsocket:
             "namespace": "audioClip:1",
             "command": "loadAudioClip",
             "playerId": await self.get_player_id(),
+            "householdId": await self.get_household_id(),
         }
         options: dict[str, Any] = {
             "name": "Sonos Websocket",
@@ -145,6 +146,7 @@ class SonosWebsocket:
             "namespace": "audioClip:1",
             "command": "cancelAudioClip",
             "playerId": await self.get_player_id(),
+            "householdId": await self.get_household_id(),
         }
         options: dict[str, Any] = {CLIP_ID_KEY: clip_id}
         return await self.send_command(command, options)
