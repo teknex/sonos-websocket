@@ -5,6 +5,10 @@ class SonosWebsocketError(Exception):
     """Base exception for Sonos websockets."""
 
 
+class SonosCommandOutcomeUnknown(SonosWebsocketError):
+    """The player may have acted without returning a usable reply."""
+
+
 class SonosWSConnectionError(SonosWebsocketError):
     """Connection error encountered on a Sonos websocket."""
 
