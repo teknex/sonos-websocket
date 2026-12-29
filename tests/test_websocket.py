@@ -1,15 +1,22 @@
 """Tests for SonosWebsocket."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 
 from sonos_websocket import SonosWebsocket
+from sonos_websocket.exception import SonosWebsocketError
 
 PLAYER_ID = "RINCON_1234567890"
 HOUSEHOLD_ID = "Sonos_test"
 CLIP_ID_VALUE = "clip-abc-123"
 TEST_URI = "http://example.com/clip.mp3"
+MISSING_ID = [
+    {"success": False, "type": "globalError"},
+    {"errorCode": "ERROR_MISSING_PARAMETERS"},
+]
 
 
 @pytest.fixture
@@ -76,7 +83,8 @@ async def test_cancel_clip(ws: SonosWebsocket) -> None:
 
 async def test_clip_with_player_id_only() -> None:
     """Discover the household once for playback and cancellation."""
-    ws = SonosWebsocket("192.168.1.100", player_id=PLAYER_ID, session=MagicMock())
+    session = MagicMock()
+    ws = SonosWebsocket("192.168.1.100", player_id=PLAYER_ID, session=session)
     discovery = [{"success": False, "householdId": HOUSEHOLD_ID}, {}]
     scheduled = [{"success": True}, {"id": CLIP_ID_VALUE}]
     with patch.object(
@@ -89,3 +97,103 @@ async def test_clip_with_player_id_only() -> None:
     assert probe.args == ({},)
     assert load.args[0]["householdId"] == HOUSEHOLD_ID
     assert cancel.args[0]["householdId"] == HOUSEHOLD_ID
+    session.get.assert_not_called()
+
+
+def _mock_status(session: MagicMock, body: bytes) -> None:
+    """Return the given status XML from a mocked HTTP request."""
+    response = MagicMock(status=200)
+    response.content.iter_chunked.return_value.__aiter__.return_value = [body]
+    session.get.return_value.__aenter__.return_value = response
+
+
+async def test_household_id_from_status() -> None:
+    """Use the full control ID for both commands when the probe omits it."""
+    session = MagicMock()
+    ws = SonosWebsocket("192.168.1.100", player_id=PLAYER_ID, session=session)
+    _mock_status(
+        session,
+        b"<ZPSupportInfo><ZPInfo><CurrentHouseholdID>Sonos</CurrentHouseholdID>"
+        b"<HouseholdControlID>Sonos_test</HouseholdControlID></ZPInfo></ZPSupportInfo>",
+    )
+    scheduled = [{"success": True}, {"id": CLIP_ID_VALUE}]
+    with patch.object(
+        ws, "send_command", side_effect=[MISSING_ID, scheduled, [{"success": True}, {}]]
+    ) as send:
+        _, clip = await ws.play_clip(TEST_URI)
+        await ws.cancel_clip(clip["id"])
+
+    session.get.assert_called_once_with(
+        "http://192.168.1.100:1400/status/zp", allow_redirects=False
+    )
+    probe, load, cancel = send.await_args_list
+    assert probe.args == ({},)
+    for command in (load, cancel):
+        assert command.args[0]["playerId"] == PLAYER_ID
+        assert command.args[0]["householdId"] == HOUSEHOLD_ID
+
+
+async def test_concurrent_household_discovery() -> None:
+    """Share a slow status lookup without reversing playback order."""
+    ws = SonosWebsocket("192.168.1.100", player_id=PLAYER_ID, session=MagicMock())
+
+    async def lookup() -> str:
+        await asyncio.sleep(0)
+        return HOUSEHOLD_ID
+
+    with (
+        patch.object(ws, "_get_household_id_from_status", side_effect=lookup) as status,
+        patch.object(ws, "send_command", return_value=MISSING_ID) as send,
+    ):
+        await asyncio.gather(ws.play_clip("first"), ws.play_clip("second"))
+
+    status.assert_awaited_once()
+    probe, first, second = send.await_args_list
+    assert probe.args == ({},)
+    assert first.args[1]["streamUrl"] == "first"
+    assert second.args[1]["streamUrl"] == "second"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        b"<invalid",
+        b"<ZPInfo><CurrentHouseholdID>Sonos</CurrentHouseholdID></ZPInfo>",
+        b"<ZPInfo><HouseholdControlID> </HouseholdControlID></ZPInfo>",
+        b"<ZPInfo><HouseholdControlID>two values</HouseholdControlID></ZPInfo>",
+        TimeoutError,
+        aiohttp.ClientConnectionError,
+    ],
+)
+async def test_invalid_player_status(result: bytes | type[Exception]) -> None:
+    """Stop before sending a clip if the control ID cannot be retrieved."""
+    session = MagicMock()
+    ws = SonosWebsocket("192.168.1.100", player_id=PLAYER_ID, session=session)
+    if isinstance(result, bytes):
+        _mock_status(session, result)
+    else:
+        session.get.return_value.__aenter__.side_effect = result
+    with patch.object(ws, "send_command", return_value=MISSING_ID) as send:
+        with pytest.raises(SonosWebsocketError, match="household ID"):
+            await ws.play_clip(TEST_URI)
+    send.assert_awaited_once_with({})
+    session.get.assert_called_once()
+
+
+async def test_close_during_discovery() -> None:
+    """Closing a client with a shared session stops pending playback."""
+    session = MagicMock()
+    client = SonosWebsocket("192.168.1.100", player_id=PLAYER_ID, session=session)
+
+    async def lookup() -> str:
+        await client.close()
+        return HOUSEHOLD_ID
+
+    with (
+        patch.object(client, "send_command", return_value=MISSING_ID) as send,
+        patch.object(client, "_get_household_id_from_status", side_effect=lookup),
+        pytest.raises(SonosWebsocketError, match="closed"),
+    ):
+        await client.play_clip(TEST_URI)
+    send.assert_awaited_once_with({})
+    session.close.assert_not_called()

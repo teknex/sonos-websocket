@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sys
 from typing import Any, cast
+from xml.etree import ElementTree
 
 import aiohttp
 from aiohttp import WSMsgType
@@ -38,13 +39,21 @@ class SonosWebsocket:
     ) -> None:
         """Initialize the websocket instance."""
         self.uri = f"wss://{ip_addr}:1443/websocket/api"
+        self._status_url = f"http://{ip_addr}:1400/status/zp"
         self._own_session = not session
         self.session = session or aiohttp.ClientSession()
         self.ws: aiohttp.ClientWebSocketResponse | None = None
+        self._household_lock = asyncio.Lock()
         self._household_id = household_id
         self._player_id = player_id
         self._connect_lock = asyncio.Lock()
+        self._generation = 0
         self._timeout = timeout
+
+    def _check_generation(self, generation: int) -> None:
+        """Reject pending work across close(), even with a shared session."""
+        if generation != self._generation:
+            raise SonosWebsocketError("Websocket closed")
 
     async def connect(self) -> None:
         """Open a persistent websocket connection and act on events."""
@@ -80,6 +89,7 @@ class SonosWebsocket:
 
     async def close(self):
         """Close the websocket connection."""
+        self._generation += 1
         if self.ws and not self.ws.closed:
             await self.ws.close()
         if self._own_session and self.session and not self.session.closed:
@@ -89,6 +99,7 @@ class SonosWebsocket:
         self, command: dict[str, Any], options: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
         """Send commands over the websocket and handle their responses."""
+        command_name = command.get("command", "Empty")
         attempt = 1
         while attempt <= MAX_ATTEMPTS:
             if not self.ws or self.ws.closed:
@@ -96,7 +107,7 @@ class SonosWebsocket:
                 assert self.ws
 
             payload = [command, options or {}]
-            _LOGGER.debug("Sending command: %s", payload)
+            _LOGGER.debug("Sending command: %s", command_name)
             try:
                 async with asyncio_timeout(self._timeout):
                     await self.ws.send_json(payload)
@@ -116,7 +127,6 @@ class SonosWebsocket:
                     return msg.json()
             attempt += 1
 
-        command_name = command.get("command", "Empty")
         raise SonosWebsocketError(
             f"{command_name} command failed after {MAX_ATTEMPTS} attempts"
         )
@@ -152,17 +162,56 @@ class SonosWebsocket:
         return await self.send_command(command, options)
 
     async def get_household_id(self) -> str:
-        """Get the household ID of this device.
-
-        Note: This is an invalid command but returns the household ID anyway.
-        """
-        if self._household_id:
-            return self._household_id
-        response, _ = await self.send_command({})
-        if household_id := response.get("householdId"):
+        """Get the household ID of this device."""
+        generation = self._generation
+        async with self._household_lock:
+            self._check_generation(generation)
+            if self._household_id:
+                return self._household_id
+            # Some players include the ID in the error response to an empty command.
+            response, _ = await self.send_command({})
+            self._check_generation(generation)
+            household_id = response.get("householdId")
+            if not isinstance(household_id, str) or not household_id.strip():
+                household_id = await self._get_household_id_from_status()
+                self._check_generation(generation)
             self._household_id = household_id
             return household_id
-        raise SonosWebsocketError("Could not determine household ID")
+
+    async def _get_household_id_from_status(self) -> str:
+        """Read the full control ID from the same player."""
+        body = bytearray()
+        try:
+            async with (
+                asyncio_timeout(self._timeout or 6),
+                self.session.get(self._status_url, allow_redirects=False) as response,
+            ):
+                if response.status != 200:
+                    raise SonosWebsocketError(
+                        f"Could not determine household ID: HTTP {response.status}"
+                    )
+                async for chunk in response.content.iter_chunked(8192):
+                    body.extend(chunk)
+                    if len(body) > 64 * 1024:
+                        raise ValueError("Player status too large")
+            xml = body.decode("utf-8")
+            if "\x00" in xml or "<!DOCTYPE" in xml:
+                raise ValueError("Unexpected document type")
+            (field,) = ElementTree.fromstring(xml).findall(".//{*}HouseholdControlID")
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            ElementTree.ParseError,
+            ValueError,
+        ):
+            raise SonosWebsocketError(
+                "Could not determine household ID from player status"
+            ) from None
+
+        value = (field.text or "").strip()
+        if len(field) or not value.isprintable() or len(value.split()) != 1:
+            raise SonosWebsocketError("Invalid household ID in player status")
+        return value
 
     async def get_groups(self) -> list[dict[str, Any]]:
         """Return the current group and player configuration."""
